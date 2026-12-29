@@ -20,7 +20,7 @@ import {
 ```typescript
 interface MoyasarOptions {
   apiKey: string              // Required: Secret API key
-  webhookSecret?: string      // Optional: Webhook secret token
+  webhookSecret?: string      // Required to process webhooks
   autoCapture?: boolean       // Optional: Default false
   enable3DS?: boolean         // Optional: Default true
   callbackUrl?: string        // Optional: For 3DS redirects
@@ -107,7 +107,8 @@ interface MoyasarOptions {
     created_at: string,       // ISO timestamp
     source: {
       type: string,
-      // ... method-specific fields
+      company?: string,       // Card network, if provided
+      transaction_url?: string, // Same redirect as data.transaction_url
     },
   },
 }
@@ -209,9 +210,15 @@ This follows the Stripe pattern and is the recommended approach for multi-method
 
 ### Key Quirks & Behaviors
 
-#### 1. Payment ID Handling
-- Accepts payment ID from `data.id` (legacy) or `data.payment_id` (standard)
-- Provides flexibility for different frontend implementations
+#### 1. Binding a payment to a session
+
+1. Create a Medusa payment session first. Supply its `data.amount` (minor units), `data.currency` and `metadata: { session_id: session.id }` when creating the Moyasar payment.
+2. On the backend, load the session from Medusa. Pass its current amount and currency code and merge only the returned `payment_id` into the saved session data when calling `updatePaymentSession`. Never accept replacement session data or totals from the storefront.
+3. Complete checkout through Medusa. The payment module supplies the session ID in the authorization context. The provider fetches the payment, verifies the ID, metadata, currency and amount, and checks prior Medusa payments for use on another session.
+
+Treat the gateway's `metadata.session_id` as write-once. The provider no longer forwards metadata or description updates. A legacy `data.id` must match `payment_id` except when submitting a replacement for a failed attempt. Recreate unbound sessions started before the upgrade and reconcile any existing charges before retrying.
+
+On retry, update only `data.payment_id` and omit the top-level `status` from the Medusa update. The provider re-fetches the previous payment and accepts a replacement only after Moyasar confirms the previous attempt failed. It verifies the new payment independently and returns the session to `pending` for checkout. A pending or successful payment cannot be replaced.
 
 #### 2. Cancel/Void Behavior
 - **Can only void AUTHORIZED payments** (not yet captured)
@@ -226,11 +233,10 @@ This follows the Stripe pattern and is the recommended approach for multi-method
 #### 4. Refund Edge Cases
 - Checks if refund already processed before throwing error
 - Supports both full and partial refunds
-- Payment status remains `CAPTURED` (refund is tracked separately)
 
 #### 5. Status Mapping
 - Both `paid` and `captured` Moyasar statuses map to Medusa's `CAPTURED` status
-- `refunded` maps to `CAPTURED` (refund is separate event)
+- Refunded, partially refunded, partially captured and token-only payments cannot authorize checkout.
 - Follows Medusa's unified payment model
 
 #### 6. 3DS Routing
@@ -244,8 +250,8 @@ This follows the Stripe pattern and is the recommended approach for multi-method
 - Asynchronous completion via customer STC Pay app notification
 
 #### 8. Webhook Secret
-- Optional if not set
-- Only verified if `webhookSecret` is configured in options
+- Set `webhookSecret` to the secret configured in Moyasar. Without a matching secret, webhooks cannot advance checkout.
+- Events must match both the saved session and the current gateway payment. Events arriving before the payment ID has been saved are ignored. Always complete checkout after saving the ID.
 
 #### 9. Currency Precision
 - Uses BigNumber internally for accurate decimal math
@@ -269,7 +275,7 @@ This follows the Stripe pattern and is the recommended approach for multi-method
 ### Security Best Practices
 
 1. **API Keys**: Use environment variables, never commit to code
-2. **Webhook Verification**: Always verify `secret_token` (enabled by default if configured)
+2. **Webhook Verification**: Configure a secret to verify `secret_token`
 3. **3DS Callback**: Use HTTPS only (required for production)
 4. **Webhook Endpoint**: Public HTTPS endpoint (not localhost)
 5. **PII Handling**: No cardholder data stored - Moyasar handles this
@@ -317,25 +323,7 @@ const trackPayment = async (payment: Payment) => {
 
 ### Webhook Event Processing
 
-```typescript
-// In your webhook handler
-const { action, data } = provider.getWebhookActionAndData(webhookData)
-
-switch (action) {
-  case 'SUCCESSFUL':
-    // Mark order as paid
-    break
-  case 'AUTHORIZED':
-    // Mark payment as authorized (awaiting capture)
-    break
-  case 'FAILED':
-    // Cancel order or request alternative payment
-    break
-  case 'CANCELED':
-    // Payment voided
-    break
-}
-```
+Use Medusa's built-in payment webhook handler. Only verified events with session data are actionable. A successful response from the webhook endpoint alone does not confirm payment.
 
 ## Support & Resources
 

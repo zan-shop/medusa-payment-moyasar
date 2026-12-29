@@ -1,3 +1,11 @@
+## [0.1.4](https://github.com/zan-shop/medusa-payment-moyasar/compare/v0.1.3...v0.1.4) (2026-12-29)
+
+
+### Bug Fixes
+
+* bind Moyasar payments to Medusa sessions before authorization ([80b5479](https://github.com/zan-shop/medusa-payment-moyasar/commit/80b54796c2ee6635644b31a92b7689b0e1822136))
+* recheck stored session terms and allow verified payment retries ([327331c](https://github.com/zan-shop/medusa-payment-moyasar/commit/327331c8f57659653b144778d8d42c13bbaccb26))
+
 ## [0.1.3](https://github.com/zan-shop/medusa-payment-moyasar/compare/v0.1.2...v0.1.3) (2026-06-02)
 
 

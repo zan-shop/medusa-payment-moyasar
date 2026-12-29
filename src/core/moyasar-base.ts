@@ -7,8 +7,9 @@
  * Follows the Stripe implementation pattern for consistency.
  */
 
-import { AbstractPaymentProvider, PaymentSessionStatus, PaymentActions } from "@medusajs/framework/utils"
+import { AbstractPaymentProvider, MedusaError, PaymentSessionStatus, PaymentActions } from "@medusajs/framework/utils"
 import type {
+  PaymentSessionDTO,
   ProviderWebhookPayload,
   WebhookActionResult,
   InitiatePaymentInput,
@@ -40,10 +41,8 @@ import type {
   MoyasarPayment,
   MoyasarPaymentStatus,
   MoyasarWebhookPayload,
-  MoyasarWebhookEvent,
   MoyasarErrorResponse,
   HandledErrorType,
-  CreatePaymentRequest,
 } from "../types"
 
 /**
@@ -207,8 +206,8 @@ abstract class MoyasarBase<
       captured: PaymentSessionStatus.CAPTURED,
       failed: PaymentSessionStatus.ERROR,
       voided: PaymentSessionStatus.CANCELED,
-      refunded: PaymentSessionStatus.CAPTURED, // Refund tracked separately
-      verified: PaymentSessionStatus.AUTHORIZED, // For tokenization
+      refunded: PaymentSessionStatus.ERROR,
+      verified: PaymentSessionStatus.ERROR, // Token verification does not move funds
     }
 
     return {
@@ -217,96 +216,97 @@ abstract class MoyasarBase<
     }
   }
 
-  /**
-   * Initiate a payment
-   * 
-   * Moyasar.js flow (Frontend creates payment):
-   * 1. Create payment session in Medusa (this method)
-   * 2. Frontend uses Moyasar.js to collect payment details and create payment
-   * 3. Frontend gets Moyasar payment ID (e.g., pay_abc123)
-   * 4. Frontend calls updatePaymentSessionWithPaymentId to store payment ID
-   * 5. Backend verifies payment via authorizePayment/getPaymentStatus using payment_id
-   * 
-   * The session data stores:
-   * - amount: in smallest currency unit
-   * - currency: currency code
-   * - description: for the payment
-   * - callback_url: where Moyasar redirects after 3DS
-   */
   async initiatePayment({
     currency_code,
     amount,
     data,
-    context: _context,
   }: InitiatePaymentInput): Promise<InitiatePaymentOutput> {
-    const amountInSmallestUnit = convertToSmallestUnit(amount, currency_code)
-
-    const sessionData = {
-      amount: amountInSmallestUnit,
-      currency: currency_code.toUpperCase(),
-      // Store original amount for validation when verifying payment
-      amount_original: amount,
-      amount_original_unit: amountInSmallestUnit,
+    const sessionId = data?.session_id
+    if (typeof sessionId !== "string" || !sessionId) {
+      throw new MedusaError(MedusaError.Types.INVALID_DATA, "Missing Medusa payment session ID")
     }
 
+    const units = convertToSmallestUnit(amount, currency_code)
     return {
       id: "",
       status: PaymentSessionStatus.PENDING,
       data: {
-        ...sessionData,
+        // Medusa merges storefront input with this result.
+        id: null,
+        payment_id: null,
+        session_id: sessionId,
         provider_id: "moyasar",
+        amount: units,
+        currency: currency_code.toUpperCase(),
+        amount_original: amount,
+        amount_original_unit: units,
       },
     }
   }
 
-  /**
-   * Authorize a payment (delegates to getPaymentStatus)
-   */
-  async authorizePayment(
-    input: AuthorizePaymentInput
-  ): Promise<AuthorizePaymentOutput> {
+  private matchesSession(payment: MoyasarPayment, data: Record<string, unknown>): boolean {
+    return payment.id === (data.payment_id ?? data.id) &&
+      payment.metadata?.session_id === data.session_id &&
+      Number.isSafeInteger(payment.amount) && payment.amount > 0 &&
+      payment.amount === data.amount_original_unit &&
+      typeof payment.currency === "string" && payment.currency === data.currency &&
+      payment.refunded === 0 &&
+      (payment.status !== "captured" || payment.captured === payment.amount)
+  }
+
+  private async usedByAnotherSession(id: string, sessionId: string): Promise<boolean> {
+    // Medusa persists the gateway ID in Payment.data.id, including after capture and refund.
+    const payments = this.container.paymentService as {
+      list(filters: Record<string, unknown>, config: Record<string, unknown>): Promise<unknown[]>
+    }
+    const matches = await payments.list(
+      { data: { id }, payment_session: { $ne: sessionId } },
+      { select: ["id"], take: 1, withDeleted: true }
+    )
+    return matches.length > 0
+  }
+
+  private async fetchPayment(id: string): Promise<MoyasarPayment> {
+    return this.executeWithRetry(() =>
+      this.moyasarClient_.get<MoyasarPayment>(`/payments/${id}`).then(res => res.data)
+    )
+  }
+
+  async authorizePayment(input: AuthorizePaymentInput): Promise<AuthorizePaymentOutput> {
+    // The payment module supplies the actual session ID as its idempotency key.
+    if (input.context?.idempotency_key !== input.data?.session_id) {
+      throw new MedusaError(MedusaError.Types.INVALID_DATA, "Incorrect Medusa payment session")
+    }
     return this.getPaymentStatus(input)
   }
 
-  /**
-   * Get payment status
-   * 
-   * The payment ID can come from:
-   * 1. input.data.id - legacy/ 직접 created payments
-   * 2. input.data.payment_id - payments created via frontend (Moyasar.js)
-   */
-  async getPaymentStatus(
-    input: GetPaymentStatusInput
-  ): Promise<GetPaymentStatusOutput> {
-    let paymentId = input?.data?.id as string | undefined
-    
-    if (!paymentId) {
-      paymentId = input?.data?.payment_id as string | undefined
+  async getPaymentStatus({ data }: GetPaymentStatusInput): Promise<GetPaymentStatusOutput> {
+    const id = data?.payment_id ?? data?.id
+    if (typeof data?.session_id !== "string" || !data.session_id ||
+        typeof id !== "string" || !/^[a-zA-Z0-9_-]+$/.test(id) ||
+        (data.id != null && id !== data.id)) {
+      throw new MedusaError(MedusaError.Types.INVALID_DATA, "Invalid Moyasar payment reference")
     }
 
-    if (!paymentId) {
-      throw this.buildError(
-        "No payment ID provided while getting payment status",
-        new Error("No payment ID provided")
-      )
+    const payment = await this.fetchPayment(id)
+    if (!this.matchesSession(payment, data) || await this.usedByAnotherSession(id, data.session_id)) {
+      throw new MedusaError(MedusaError.Types.INVALID_DATA, "Moyasar payment does not match the payment session")
     }
-
-    const payment = await this.executeWithRetry(() =>
-      this.moyasarClient_.get<MoyasarPayment>(`/payments/${paymentId}`).then(res => res.data)
-    )
-    
-    console.log('[Moyasar] Payment status from API:', payment.status)
-    
-    const statusResponse = this.getStatus(payment)
 
     return {
-      status: statusResponse.status,
+      status: this.getStatus(payment).status,
       data: {
-        ...statusResponse.data,
-        // Keep payment_id for reference
-        payment_id: paymentId,
+        id,
+        payment_id: id,
+        session_id: data.session_id,
+        provider_id: "moyasar",
+        amount: payment.amount,
+        amount_original: data.amount_original,
+        amount_original_unit: data.amount_original_unit,
+        currency: payment.currency,
+        status: payment.status,
       },
-    } as unknown as GetPaymentStatusOutput
+    }
   }
 
   /**
@@ -518,84 +518,71 @@ abstract class MoyasarBase<
     return { data: payment as unknown as Record<string, unknown> }
   }
 
-  /**
-   * Update payment
-   */
-  async updatePayment({
-    data,
-    context,
-  }: UpdatePaymentInput): Promise<UpdatePaymentOutput> {
-    const id = (data?.payment_id || data?.id) as string
-
-    if (!id) {
-      return { data: {} }
+  async updatePayment({ data, amount, currency_code }: UpdatePaymentInput): Promise<UpdatePaymentOutput> {
+    // Rebuild terms from Medusa. Never PATCH shopper-supplied metadata onto a payment.
+    const session = await this.initiatePayment({ data, amount, currency_code })
+    if (!data?.payment_id && !data?.id) {
+      return { data: session.data }
     }
-
-    const updateData: any = {}
-    
-    if ((data as any)?.description) {
-      updateData.description = (data as any).description
-    }
-    
-    if ((data as any)?.metadata) {
-      updateData.metadata = (data as any).metadata
-    }
-
-    if (Object.keys(updateData).length > 0) {
-      const payment = await this.moyasarClient_.patch<MoyasarPayment>(
-        `/payments/${id}`,
-        updateData
-      ).then(res => res.data)
-
-      return { data: payment as unknown as Record<string, unknown> }
-    }
-
-    // No updates, just return current state
-    return this.retrievePayment({ data: { payment_id: id } })
+    const result = await this.getPaymentStatus({
+      data: { ...session.data, id: data.id, payment_id: data.payment_id },
+    })
+    // Only authorizePayment may promote the session to authorized or captured.
+    return { data: result.data }
   }
 
-  /**
-   * Handle webhook events from Moyasar
-   */
   async getWebhookActionAndData(
-    data: ProviderWebhookPayload["payload"]
+    payload: ProviderWebhookPayload["payload"]
   ): Promise<WebhookActionResult> {
-    try {
-      const webhookPayload = data.data as unknown as MoyasarWebhookPayload
+    const event = payload.data as unknown as MoyasarWebhookPayload
+    if (!this.options_.webhookSecret || event.secret_token !== this.options_.webhookSecret) {
+      return { action: PaymentActions.FAILED }
+    }
 
-      // Verify webhook authenticity
-      if (this.options_.webhookSecret) {
-        if (webhookPayload.secret_token !== this.options_.webhookSecret) {
-          throw new Error("Invalid webhook signature")
-        }
-      }
+    const ignored = { action: PaymentActions.NOT_SUPPORTED }
+    const payment = event.data
+    const sessionId = payment?.metadata?.session_id
+    if (typeof sessionId !== "string" || !sessionId ||
+        event.type !== `payment_${payment.status}`) {
+      return ignored
+    }
 
-      const payment = webhookPayload.data
-      const eventType = webhookPayload.type
+    const actions: Partial<Record<MoyasarPaymentStatus, PaymentActions>> = {
+      paid: PaymentActions.SUCCESSFUL,
+      captured: PaymentActions.SUCCESSFUL,
+      authorized: PaymentActions.AUTHORIZED,
+      failed: PaymentActions.FAILED,
+      voided: PaymentActions.CANCELED,
+    }
+    const action = actions[payment.status]
+    if (!action || typeof action !== "string") {
+      return ignored
+    }
 
-      const eventActionMap: Partial<Record<MoyasarWebhookEvent, PaymentActions>> = {
-        payment_paid: PaymentActions.SUCCESSFUL,
-        payment_failed: PaymentActions.FAILED,
-        payment_authorized: PaymentActions.AUTHORIZED,
-        payment_captured: PaymentActions.SUCCESSFUL,
-        payment_voided: PaymentActions.CANCELED,
-        payment_verified: PaymentActions.AUTHORIZED,
-        payment_refunded: PaymentActions.NOT_SUPPORTED,
-      }
+    // Webhook metadata is a lookup hint. Only act on a payment already bound by Medusa.
+    const sessions = this.container.paymentSessionService as {
+      list(filter: { id: string }): Promise<PaymentSessionDTO[]>
+    }
+    const [session] = await sessions.list({ id: sessionId })
+    if (!session || session.id !== sessionId || !/^pp_moyasar(?:_|$)/.test(session.provider_id) ||
+        session.data.session_id !== sessionId || session.data.payment_id !== payment.id ||
+        session.data.amount_original_unit !== convertToSmallestUnit(session.amount, session.currency_code) ||
+        session.data.currency !== session.currency_code.toUpperCase() ||
+        !this.matchesSession(payment, session.data)) {
+      return ignored
+    }
 
-      const action = eventActionMap[eventType] || PaymentActions.NOT_SUPPORTED
-
-      const sessionId = payment.metadata?.session_id as string | undefined
-
-      return {
-        action,
-        data: {
-          session_id: sessionId || payment.id,
-          amount: convertFromSmallestUnit(payment.amount, payment.currency),
-        },
-      }
-    } catch (error) {
-      throw this.buildError("Failed to process webhook", error)
+    const live = await this.fetchPayment(payment.id)
+    if (live.status !== payment.status || !this.matchesSession(live, session.data) ||
+        await this.usedByAnotherSession(payment.id, sessionId)) {
+      return ignored
+    }
+    return {
+      action,
+      data: {
+        session_id: sessionId,
+        amount: convertFromSmallestUnit(live.amount, live.currency),
+      },
     }
   }
 }

@@ -244,8 +244,38 @@ abstract class MoyasarBase<
     }
   }
 
+  private paymentId(data: Record<string, unknown>, previous?: string): string | undefined {
+    const id = data.payment_id ?? data.id
+    if (typeof id === "string" && /^[a-zA-Z0-9_-]+$/.test(id) &&
+        (data.id == null || data.id === id || data.id === previous)) {
+      return id
+    }
+  }
+
+  private async storedSession(sessionId: unknown): Promise<PaymentSessionDTO | undefined> {
+    if (typeof sessionId !== "string" || !sessionId) {
+      return
+    }
+    const sessions = this.container.paymentSessionService as {
+      list(filter: { id: string }): Promise<PaymentSessionDTO[]>
+    }
+    const [session] = await sessions.list({ id: sessionId })
+    if (!session || session.id !== sessionId || !/^pp_moyasar(?:_|$)/.test(session.provider_id)) {
+      return
+    }
+
+    const { data } = session
+    if (data.session_id !== sessionId ||
+        data.amount_original_unit !== convertToSmallestUnit(session.amount, session.currency_code) ||
+        data.currency !== session.currency_code.toUpperCase() ||
+        ((data.id != null || data.payment_id != null) && !this.paymentId(data))) {
+      return
+    }
+    return session
+  }
+
   private matchesSession(payment: MoyasarPayment, data: Record<string, unknown>): boolean {
-    return payment.id === (data.payment_id ?? data.id) &&
+    return payment.id === this.paymentId(data) &&
       payment.metadata?.session_id === data.session_id &&
       Number.isSafeInteger(payment.amount) && payment.amount > 0 &&
       payment.amount === data.amount_original_unit &&
@@ -273,18 +303,23 @@ abstract class MoyasarBase<
   }
 
   async authorizePayment(input: AuthorizePaymentInput): Promise<AuthorizePaymentOutput> {
-    // The payment module supplies the actual session ID as its idempotency key.
-    if (input.context?.idempotency_key !== input.data?.session_id) {
+    const sessionId = input.context?.idempotency_key
+    const data = input.data
+    if (!sessionId || sessionId !== data?.session_id) {
       throw new MedusaError(MedusaError.Types.INVALID_DATA, "Incorrect Medusa payment session")
     }
-    return this.getPaymentStatus(input)
+    const session = await this.storedSession(sessionId)
+    if (!session || this.paymentId(data) !== this.paymentId(session.data) ||
+        data.amount_original_unit !== session.data.amount_original_unit ||
+        data.currency !== session.data.currency) {
+      throw new MedusaError(MedusaError.Types.INVALID_DATA, "Stale Medusa payment session")
+    }
+    return this.getPaymentStatus({ data: session.data })
   }
 
   async getPaymentStatus({ data }: GetPaymentStatusInput): Promise<GetPaymentStatusOutput> {
-    const id = data?.payment_id ?? data?.id
-    if (typeof data?.session_id !== "string" || !data.session_id ||
-        typeof id !== "string" || !/^[a-zA-Z0-9_-]+$/.test(id) ||
-        (data.id != null && id !== data.id)) {
+    const id = data && this.paymentId(data)
+    if (!id || typeof data?.session_id !== "string" || !data.session_id) {
       throw new MedusaError(MedusaError.Types.INVALID_DATA, "Invalid Moyasar payment reference")
     }
 
@@ -293,6 +328,8 @@ abstract class MoyasarBase<
       throw new MedusaError(MedusaError.Types.INVALID_DATA, "Moyasar payment does not match the payment session")
     }
 
+    const { source } = payment
+    const transactionUrl = source && "transaction_url" in source ? source.transaction_url : undefined
     return {
       status: this.getStatus(payment).status,
       data: {
@@ -305,6 +342,14 @@ abstract class MoyasarBase<
         amount_original_unit: data.amount_original_unit,
         currency: payment.currency,
         status: payment.status,
+        created_at: payment.created_at,
+        method_type: source?.type,
+        transaction_url: transactionUrl,
+        source: source && {
+          type: source.type,
+          company: "company" in source ? source.company : undefined,
+          transaction_url: transactionUrl,
+        },
       },
     }
   }
@@ -518,17 +563,33 @@ abstract class MoyasarBase<
     return { data: payment as unknown as Record<string, unknown> }
   }
 
-  async updatePayment({ data, amount, currency_code }: UpdatePaymentInput): Promise<UpdatePaymentOutput> {
+  async updatePayment({ data = {}, amount, currency_code }: UpdatePaymentInput): Promise<UpdatePaymentOutput> {
     // Rebuild terms from Medusa. Never PATCH shopper-supplied metadata onto a payment.
     const session = await this.initiatePayment({ data, amount, currency_code })
-    if (!data?.payment_id && !data?.id) {
+    const stored = await this.storedSession(data.session_id)
+    if (!stored) {
+      throw new MedusaError(MedusaError.Types.INVALID_DATA, "Invalid Medusa payment session")
+    }
+    const previous = this.paymentId(stored.data)
+    if (!previous && data.payment_id == null && data.id == null) {
       return { data: session.data }
     }
-    const result = await this.getPaymentStatus({
-      data: { ...session.data, id: data.id, payment_id: data.payment_id },
-    })
-    // Only authorizePayment may promote the session to authorized or captured.
-    return { data: result.data }
+    const id = this.paymentId(data, previous)
+    if (!id) {
+      throw new MedusaError(MedusaError.Types.INVALID_DATA, "Invalid Moyasar payment reference")
+    }
+
+    const retry = previous !== undefined && previous !== id
+    if (retry) {
+      const prior = await this.fetchPayment(previous)
+      if (stored.authorized_at || prior.status !== "failed" || !this.matchesSession(prior, stored.data)) {
+        throw new MedusaError(MedusaError.Types.INVALID_DATA, "Cannot replace this Moyasar payment")
+      }
+    }
+
+    const result = await this.getPaymentStatus({ data: { ...session.data, payment_id: id } })
+    // A previous authorization error leaves the session ineligible for cart completion.
+    return { data: result.data, status: retry ? PaymentSessionStatus.PENDING : undefined }
   }
 
   async getWebhookActionAndData(
@@ -560,15 +621,8 @@ abstract class MoyasarBase<
     }
 
     // Webhook metadata is a lookup hint. Only act on a payment already bound by Medusa.
-    const sessions = this.container.paymentSessionService as {
-      list(filter: { id: string }): Promise<PaymentSessionDTO[]>
-    }
-    const [session] = await sessions.list({ id: sessionId })
-    if (!session || session.id !== sessionId || !/^pp_moyasar(?:_|$)/.test(session.provider_id) ||
-        session.data.session_id !== sessionId || session.data.payment_id !== payment.id ||
-        session.data.amount_original_unit !== convertToSmallestUnit(session.amount, session.currency_code) ||
-        session.data.currency !== session.currency_code.toUpperCase() ||
-        !this.matchesSession(payment, session.data)) {
+    const session = await this.storedSession(sessionId)
+    if (!session || !payment.id || !this.matchesSession(payment, session.data)) {
       return ignored
     }
 

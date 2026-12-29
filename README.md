@@ -107,7 +107,8 @@ interface MoyasarOptions {
     created_at: string,       // ISO timestamp
     source: {
       type: string,
-      // ... method-specific fields
+      company?: string,       // Card network, if provided
+      transaction_url?: string, // Same redirect as data.transaction_url
     },
   },
 }
@@ -215,7 +216,9 @@ This follows the Stripe pattern and is the recommended approach for multi-method
 2. On the backend, load the session from Medusa. Pass its current amount and currency code and merge only the returned `payment_id` into the saved session data when calling `updatePaymentSession`. Never accept replacement session data or totals from the storefront.
 3. Complete checkout through Medusa. The payment module supplies the session ID in the authorization context. The provider fetches the payment, verifies the ID, metadata, currency and amount, and checks prior Medusa payments for use on another session.
 
-Treat the gateway's `metadata.session_id` as write-once. The provider no longer forwards metadata or description updates. A legacy `data.id` must match any supplied `payment_id`. Recreate unbound sessions started before the upgrade and reconcile any existing charges before retrying.
+Treat the gateway's `metadata.session_id` as write-once. The provider no longer forwards metadata or description updates. A legacy `data.id` must match `payment_id` except when submitting a replacement for a failed attempt. Recreate unbound sessions started before the upgrade and reconcile any existing charges before retrying.
+
+On retry, update only `data.payment_id` and omit the top-level `status` from the Medusa update. The provider re-fetches the previous payment and accepts a replacement only after Moyasar confirms the previous attempt failed. It verifies the new payment independently and returns the session to `pending` for checkout. A pending or successful payment cannot be replaced.
 
 #### 2. Cancel/Void Behavior
 - **Can only void AUTHORIZED payments** (not yet captured)

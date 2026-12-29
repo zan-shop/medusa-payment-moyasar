@@ -144,8 +144,82 @@ it("validates the stored session even when the webhook agrees with the gateway",
 })
 
 it("refreshes unbound session terms and supports matching legacy IDs", async () => {
+  list.mockResolvedValueOnce([{
+    id: session_id, ...terms, data: { ...data, payment_id: null }, provider_id: "pp_moyasar_moyasar",
+  }])
   const update = await provider.updatePayment({ amount: 2, currency_code: "kwd", data: { session_id } })
   expect(update.data).toMatchObject({ amount_original_unit: 2000, currency: "KWD", session_id })
   await expect(provider.getPaymentStatus({ data: { ...data, payment_id: null, id } }))
     .resolves.toMatchObject({ status: PaymentSessionStatus.CAPTURED })
+})
+
+const retryId = "c52aa693-42d2-479a-9c90-9afb36d3f312"
+
+it("rechecks a failed attempt before binding the replacement and ignores the old event", async () => {
+  const failed = { ...payment, status: "failed" }
+  get.mockResolvedValue({ data: failed })
+  const first = await provider.updatePayment({ ...terms, data })
+  list.mockResolvedValue([{ id: session_id, ...terms, data: first.data, provider_id: "pp_moyasar_moyasar" }])
+  get.mockClear().mockResolvedValueOnce({ data: failed }).mockResolvedValue({ data: { ...payment, id: retryId } })
+  const retry = await provider.updatePayment({ ...terms, data: { ...first.data, payment_id: retryId } })
+  expect(get.mock.calls).toEqual([[`/payments/${id}`], [`/payments/${retryId}`]])
+  expect(retry.status).toBe(PaymentSessionStatus.PENDING)
+  expect(retry.data).toMatchObject({ id: retryId, payment_id: retryId })
+  list.mockResolvedValue([{ id: session_id, ...terms, data: retry.data, provider_id: "pp_moyasar_moyasar" }])
+  await expect(provider.getWebhookActionAndData(webhook("payment_failed", failed)))
+    .resolves.toEqual({ action: PaymentActions.NOT_SUPPORTED })
+  await expect(provider.authorizePayment({ data: retry.data, context }))
+    .resolves.toMatchObject({ status: PaymentSessionStatus.CAPTURED })
+})
+
+it.each(["paid", "authorized", "captured", "initiated", "voided"])(
+  "does not replace a payment with status %s even if the cached status says failed", async status => {
+    get.mockResolvedValueOnce({ data: { ...payment, status } })
+    await expect(provider.updatePayment({
+      ...terms, data: { ...data, id, status: "failed", payment_id: retryId },
+    })).rejects.toThrow()
+    expect(get.mock.calls).toEqual([[`/payments/${id}`]])
+  }
+)
+
+it("checks replacement terms and rejects a different payment even if both input IDs change", async () => {
+  get.mockResolvedValueOnce({ data: { ...payment, status: "failed" } })
+    .mockResolvedValueOnce({ data: { ...payment, id: retryId, amount: 100 } })
+  await expect(provider.updatePayment({ ...terms, data: { ...data, id, payment_id: retryId } })).rejects.toThrow()
+  get.mockResolvedValue({ data: payment })
+  await expect(provider.updatePayment({ ...terms, data: { ...data, id: retryId, payment_id: retryId } })).rejects.toThrow()
+  expect(get).toHaveBeenLastCalledWith(`/payments/${id}`)
+})
+
+it.each([{ amount: 30 }, { currency_code: "usd" }, { data: { payment_id: retryId } }])(
+  "rejects a stale session at authorization %j", async mismatch => {
+    list.mockResolvedValue([{ id: session_id, ...terms, data, provider_id: "pp_moyasar_moyasar", ...mismatch }])
+    await expect(provider.authorizePayment({ data, context })).rejects.toThrow()
+    expect(get).not.toHaveBeenCalled()
+  }
+)
+
+it("rejects conflicting stored references in webhooks and authorization", async () => {
+  list.mockResolvedValue([{
+    id: session_id, ...terms, data: { ...data, id: retryId }, provider_id: "pp_moyasar_moyasar",
+  }])
+  await expect(provider.getWebhookActionAndData(webhook())).resolves.toEqual({ action: PaymentActions.NOT_SUPPORTED })
+  await expect(provider.authorizePayment({ data, context })).rejects.toThrow()
+  expect(get).not.toHaveBeenCalled()
+})
+
+it("preserves the redirect and method without exposing cardholder details or tokens", async () => {
+  const created_at = "2026-01-01T10:00:00Z"
+  const transaction_url = "https://example.com/3ds"
+  const source = { type: "creditcard", company: "visa", transaction_url }
+  get.mockResolvedValue({ data: {
+    ...payment, status: "initiated", created_at,
+    source: { ...source, name: "Customer", number: "masked", token: "private" },
+  } })
+  const update = await provider.updatePayment({ ...terms, data })
+  expect(update.data).toMatchObject({ method_type: "creditcard", created_at, transaction_url })
+  expect(update.data?.source).toEqual(source)
+  const pending = await provider.authorizePayment({ data: update.data, context })
+  expect(pending.status).toBe(PaymentSessionStatus.PENDING)
+  expect(pending.data?.source).toEqual(source)
 })
